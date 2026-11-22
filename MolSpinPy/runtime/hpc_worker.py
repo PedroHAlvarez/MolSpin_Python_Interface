@@ -6,16 +6,27 @@ import gzip
 import shutil
 import numpy as np
 import mmap
+import zipfile
+import io
 
 
-def ProcessSingleFile(filename, output_dir):
+def ProcessSingleFileOld(filename, output_dir):
     if filename.endswith(".log"):
-        return
+            return
     print(f"DEBUG: Processing file: {filename}")
     lines = _ReadFile(filename)
     base_name = os.path.basename(filename)
     output_path = os.path.join(output_dir, f"{base_name}.npz")
     _SaveToNPZ(lines, output_path)
+
+def ProcessSingleFile(filename, output_dir):
+    if filename.endswith(".log"):
+            return
+    print(f"DEBUG: Processing file: {filename}")
+    print(f"DEBUG: File size before processing: ({_print_file_size(filename)})")
+    base_name = os.path.basename(filename)
+    output_path = os.path.join(output_dir, f"{base_name}.npz")
+    _SaveToNPZ(filename, output_path)
 
 def _ReadFile(filename):
     if isinstance(filename,str):
@@ -26,7 +37,13 @@ def _ReadFile(filename):
                     lines.append(line.decode('utf-8').split())
                 return lines
 
-def _SaveToNPZ(lines, filename):
+def _print_file_size(filepath):
+    size_bytes = os.path.getsize(filepath)
+    size_mb = size_bytes / (1024 * 1024)
+    size_gb = size_bytes / (1024 ** 3)
+    return f"{size_bytes:,} bytes, ({size_mb:.2f} MB , {size_gb:.2f} GB)"
+
+def _SaveToNPZOld(lines, filename):
     header_names = lines[0]
     print(f"DEBUG: Header names extracted: {header_names}")
     print(f"DEBUG: Number of data rows: {len(lines) - 1}")
@@ -42,6 +59,38 @@ def _SaveToNPZ(lines, filename):
             save_dict[name] = np.array(col_data, dtype=object)
 
     np.savez(filename, **save_dict)
+
+def _write_npz_member(zf, name, arr):
+    buf = io.BytesIO()
+    np.save(buf, arr, allow_pickle=False)
+    zf.writestr(f"{name}.npy", buf.getvalue())
+    del buf
+
+def _SaveToNPZ(dat_path, filename, dtype=np.float32):
+    with open(dat_path, "r", encoding="utf-8") as f:
+        header_line = f.readline()
+        if not header_line:
+            raise ValueError(f"Empty data file: {dat_path}")
+        header_names = header_line.split()
+
+    data = np.loadtxt(dat_path, skiprows=1, dtype=dtype, encoding="utf-8")
+    data = np.atleast_2d(data)
+
+    print(f"DEBUG: Header names extracted: {header_names}")
+    print(f"DEBUG: Number of data rows: {data.shape[0]}")
+
+    try:
+        with zipfile.ZipFile(filename, mode="w", compression=zipfile.ZIP_STORED) as zf:
+            _write_npz_member(zf, "_group_map", data[:, 0])
+
+            for i, name in enumerate(header_names):
+                if i == 0:
+                    continue
+                if i < data.shape[1]:
+                    _write_npz_member(zf, name, data[:, i])
+    finally:
+        del data
+
 
 def reconstruct(manifest_path, task_idx, output_dir, gzip_file = True):
     if not os.path.exists(manifest_path):
