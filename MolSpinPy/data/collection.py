@@ -9,18 +9,19 @@ Rows are addressed by *global row index*: the position of a row in the
 concatenation of all files, in the order the files were given.
 """
 
+import os
 import re
 import threading
 import zipfile
+from collections.abc import Mapping
 from collections import OrderedDict
 from multiprocessing import shared_memory
 
 import numpy as np
 
+from .column_store import ColumnStore, is_column_store
+from .memory import DEFAULT_MAX_CACHE_BYTES, DEFAULT_MAX_OPEN_FILES
 from .reader import GROUP_MAP_KEY, resolve_path
-
-DEFAULT_MAX_OPEN_FILES = 64
-DEFAULT_MAX_CACHE_BYTES = 2 * 1024**3
 
 _GROUP_KEY = re.compile(r"^f(\d+)_g(-?\d+)$")
 
@@ -60,6 +61,10 @@ class _FileStore:
     """Shared file handles and column cache behind a collection and its slices."""
 
     def __init__(self, filenames, max_open_files, max_cache_bytes):
+        if not isinstance(max_open_files, int) or max_open_files < 1:
+            raise ValueError("max_open_files must be a positive integer.")
+        if not isinstance(max_cache_bytes, int) or max_cache_bytes < 0:
+            raise ValueError("max_cache_bytes must be a non-negative integer.")
         self.filenames = [resolve_path(name) for name in filenames]
         self.max_open_files = max_open_files
         self.max_cache_bytes = max_cache_bytes
@@ -67,12 +72,28 @@ class _FileStore:
         self._handles = OrderedDict()
         self._columns = OrderedDict()
         self._cached_bytes = 0
-        self.row_counts = [_count_rows(name) for name in self.filenames]
+        self._cache_hits = 0
+        self._cache_misses = 0
+        self._evictions = 0
+        self._materialized_bytes = 0
+        self._peak_column_bytes = 0
+        self._mapped_column_opens = 0
+        self._peak_cached_bytes = 0
+        self._stores = [
+            ColumnStore(name) if is_column_store(name) else None for name in self.filenames
+        ]
+        self.row_counts = [
+            store.row_count if store is not None else _count_rows(name)
+            for name, store in zip(self.filenames, self._stores)
+        ]
         self.offsets = np.concatenate([[0], np.cumsum(self.row_counts)]).astype(np.int64)
         self.keys = []
         if self.filenames:
-            with np.load(self.filenames[0], allow_pickle=True) as first:
-                self.keys = [k for k in first.files if k != GROUP_MAP_KEY]
+            if self._stores[0] is None:
+                with np.load(self.filenames[0], allow_pickle=True) as first:
+                    self.keys = [k for k in first.files if k != GROUP_MAP_KEY]
+            else:
+                self.keys = self._stores[0].keys
 
     @property
     def total_rows(self):
@@ -92,20 +113,31 @@ class _FileStore:
 
     def file_column(self, file_index, key):
         with self._lock:
+            store = self._stores[file_index]
+            if store is not None:
+                self._mapped_column_opens += 1
+                return store.open_column(key)
             cache_key = (file_index, key)
             column = self._columns.get(cache_key)
             if column is not None:
+                self._cache_hits += 1
                 self._columns.move_to_end(cache_key)
                 return column
+            self._cache_misses += 1
             try:
                 column = np.asarray(self._handle(file_index)[key])
             except KeyError:
                 raise KeyError(f"Column '{key}' not found in {self.filenames[file_index]}") from None
-            self._columns[cache_key] = column
-            self._cached_bytes += column.nbytes
-            while self._cached_bytes > self.max_cache_bytes and len(self._columns) > 1:
-                _, old = self._columns.popitem(last=False)
-                self._cached_bytes -= old.nbytes
+            self._materialized_bytes += column.nbytes
+            self._peak_column_bytes = max(self._peak_column_bytes, column.nbytes)
+            if column.nbytes <= self.max_cache_bytes:
+                while self._cached_bytes + column.nbytes > self.max_cache_bytes and self._columns:
+                    _, old = self._columns.popitem(last=False)
+                    self._cached_bytes -= old.nbytes
+                    self._evictions += 1
+                self._columns[cache_key] = column
+                self._cached_bytes += column.nbytes
+                self._peak_cached_bytes = max(self._peak_cached_bytes, self._cached_bytes)
             return column
 
     def read(self, key, indices):
@@ -116,6 +148,9 @@ class _FileStore:
                 raise IndexError(f"Row {index} out of range (0..{self.total_rows - 1}).")
             file_index = int(np.searchsorted(self.offsets, index, side="right")) - 1
             return self.file_column(file_index, key)[index - self.offsets[file_index]]
+
+        if isinstance(indices, RowSpan):
+            return self._read_span(key, indices)
 
         indices = np.asarray(indices, dtype=np.int64)
         if indices.size == 0:
@@ -137,22 +172,49 @@ class _FileStore:
             result[mask] = part
         return result
 
+    def _read_span(self, key, span):
+        pieces = []
+        dtype = None
+        for start, stop in span.ranges:
+            while start < stop:
+                file_index = int(np.searchsorted(self.offsets, start, side="right")) - 1
+                local_start = int(start - self.offsets[file_index])
+                local_stop = min(stop - self.offsets[file_index], self.row_counts[file_index])
+                part = self.file_column(file_index, key)[local_start:local_stop]
+                pieces.append(part)
+                dtype = part.dtype
+                start = self.offsets[file_index] + local_stop
+        if not pieces:
+            return np.empty(0)
+        if len(pieces) == 1:
+            return pieces[0]
+        return np.concatenate(pieces).astype(dtype, copy=False)
+
     def file_groups(self, file_index):
-        """``{group id: global row indices}`` for one file."""
+        """Return compact row spans for each group in one file."""
         labels = self.file_column(file_index, GROUP_MAP_KEY)
         if labels.size == 0:
+            if isinstance(labels, np.memmap):
+                labels._mmap.close()
             return {}
         try:
-            ids = labels.astype(np.int64)
-        except (ValueError, TypeError):
-            _, ids = np.unique(labels, return_inverse=True)
-            ids = ids.reshape(-1)
-        order = np.argsort(ids, kind="stable")
-        sorted_ids = ids[order]
-        bounds = np.flatnonzero(sorted_ids[1:] != sorted_ids[:-1]) + 1
-        pieces = np.split(order + self.offsets[file_index], bounds)
-        firsts = np.concatenate([[0], bounds])
-        return {int(sorted_ids[start]): piece for start, piece in zip(firsts, pieces)}
+            try:
+                ids = labels.astype(np.int64)
+            except (ValueError, TypeError):
+                _, ids = np.unique(labels, return_inverse=True)
+                ids = ids.reshape(-1)
+            bounds = np.flatnonzero(ids[1:] != ids[:-1]) + 1
+            starts = np.concatenate([[0], bounds])
+            stops = np.concatenate([bounds, [len(ids)]])
+            found = OrderedDict()
+            offset = int(self.offsets[file_index])
+            for start, stop in zip(starts, stops):
+                group_id = int(ids[start])
+                found.setdefault(group_id, []).append((offset + int(start), offset + int(stop)))
+        finally:
+            if isinstance(labels, np.memmap):
+                labels._mmap.close()
+        return {group_id: RowSpan(ranges) for group_id, ranges in found.items()}
 
     def drop_file(self, file_index):
         with self._lock:
@@ -169,6 +231,72 @@ class _FileStore:
             self._handles.clear()
             self._columns.clear()
             self._cached_bytes = 0
+
+    def stats(self):
+        """Snapshot of cache counters and process RSS, without changing state."""
+        with self._lock:
+            rss_bytes = None
+            try:
+                page_size = os.sysconf("SC_PAGE_SIZE")
+                with open("/proc/self/statm", encoding="ascii") as handle:
+                    resident_pages = int(handle.read().split()[1])
+                rss_bytes = resident_pages * page_size
+            except (AttributeError, OSError, ValueError):
+                pass
+            return {
+                "cache_bytes": self._cached_bytes,
+                "max_cache_bytes": self.max_cache_bytes,
+                "peak_cached_bytes": self._peak_cached_bytes,
+                "materialized_column_bytes": self._materialized_bytes,
+                "peak_materialized_column_bytes": self._peak_column_bytes,
+                "cache_hits": self._cache_hits,
+                "cache_misses": self._cache_misses,
+                "cache_evictions": self._evictions,
+                "open_file_handles": len(self._handles),
+                "mapped_column_opens": self._mapped_column_opens,
+                "max_open_files": self.max_open_files,
+                "rss_bytes": rss_bytes,
+            }
+
+
+class RowSpan:
+    """One or more contiguous global ranges without a full per-row index array."""
+
+    __slots__ = ("ranges", "size")
+
+    def __init__(self, ranges):
+        self.ranges = tuple((int(start), int(stop)) for start, stop in ranges)
+        if any(stop < start for start, stop in self.ranges):
+            raise ValueError("Row ranges must be ordered.")
+        self.size = sum(stop - start for start, stop in self.ranges)
+
+    def __len__(self):
+        return self.size
+
+    def __iter__(self):
+        for start, stop in self.ranges:
+            yield from range(start, stop)
+
+    def __array__(self, dtype=None, copy=None):
+        values = np.fromiter(self, dtype=np.int64, count=self.size)
+        return values.astype(dtype, copy=False) if dtype is not None else values
+
+    def __getitem__(self, selection):
+        if isinstance(selection, slice):
+            values = np.fromiter(self, dtype=np.int64, count=self.size)
+            return values[selection]
+        if isinstance(selection, (int, np.integer)):
+            index = int(selection)
+            if index < 0:
+                index += self.size
+            if index < 0 or index >= self.size:
+                raise IndexError("Row index out of range.")
+            for start, stop in self.ranges:
+                length = stop - start
+                if index < length:
+                    return start + index
+                index -= length
+        return np.asarray(self)[selection]
 
 
 class Row:
@@ -231,6 +359,30 @@ class GroupView:
         for index in self.indices:
             yield Row(self._store, index, self.keys)
 
+    def iter_chunks(self, columns, chunk_size=100_000, overlap=0):
+        """Yield bounded row blocks for one column or a sequence of columns.
+
+        The yielded arrays are owned by the caller and may be retained or
+        modified as needed. The iterator itself retains no previous block.
+        """
+        if not isinstance(chunk_size, int) or chunk_size < 1:
+            raise ValueError("chunk_size must be a positive integer.")
+        if not isinstance(overlap, int) or not 0 <= overlap < chunk_size:
+            raise ValueError("overlap must be an integer smaller than chunk_size.")
+        single = isinstance(columns, str)
+        names = [columns] if single else list(columns)
+        unknown = [name for name in names if name not in self.keys]
+        if unknown:
+            raise KeyError(f"Columns not found in group: {unknown}")
+        step = chunk_size - overlap
+        for start in range(0, len(self.indices), step):
+            selected = self.indices[start : start + chunk_size]
+            values = {name: self._store.read(name, selected) for name in names}
+            if single:
+                yield values[names[0]]
+            else:
+                yield values
+
 
 class ColumnProxy:
     __slots__ = ("_collection", "key")
@@ -261,6 +413,27 @@ class DataProxy:
 
     def _get_data_from_global_idx(self, name, indices):
         return self._collection.column(name, indices)
+
+
+class LazyColumnMap(Mapping):
+    """Mapping that resolves and caches collection columns only when requested."""
+
+    __slots__ = ("_collection",)
+
+    def __init__(self, collection):
+        self._collection = collection
+
+    def __getitem__(self, key):
+        return self._collection.column(key)
+
+    def __iter__(self):
+        return iter(self._collection.keys)
+
+    def __len__(self):
+        return len(self._collection.keys)
+
+    def __contains__(self, key):
+        return key in self._collection.keys
 
 
 class SharedColumn:
@@ -304,10 +477,16 @@ class DataCollection:
         filenames=None,
         max_open_files=DEFAULT_MAX_OPEN_FILES,
         max_cache_bytes=DEFAULT_MAX_CACHE_BYTES,
+        memory_policy=None,
+        worker_count=1,
         _store=None,
         _groups=None,
     ):
         self._lock = threading.RLock()
+        if memory_policy is not None:
+            limits = memory_policy.for_workers(worker_count)
+            max_open_files = limits["max_open_files"]
+            max_cache_bytes = limits["max_cache_bytes"]
         self._max_open_files = max_open_files
         self._max_cache_bytes = max_cache_bytes
         if _store is not None:
@@ -438,17 +617,37 @@ class DataCollection:
         """Close file handles and drop cached columns; data is reopened on next access."""
         self._store.close()
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+        return False
+
+    def stats(self):
+        """Return cache, materialization, open-handle, and current-RSS statistics."""
+        return self._store.stats()
+
     # --- data access -----------------------------------------------------
 
     def column(self, key, indices=None):
         """Column values at global row ``indices`` (all rows of this collection by default)."""
         if indices is None:
+            if not self._derived:
+                if self.n_files == 1:
+                    return self._store.file_column(0, key)
+                parts = [self._store.file_column(index, key) for index in range(self.n_files)]
+                return parts[0] if len(parts) == 1 else np.concatenate(parts)
             indices = self.active_indices
         return self._store.read(key, indices)
 
     @property
     def data(self):
         return DataProxy(self)
+
+    def lazy_columns(self):
+        """Return a mapping that opens columns only on ``mapping[key]``."""
+        return LazyColumnMap(self)
 
     def unique(self, key):
         return np.unique(self.column(key))

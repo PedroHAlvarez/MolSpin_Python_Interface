@@ -453,11 +453,80 @@ data file whose first row contains column names, then saves an NPZ
 archive with parsed columns. This is used by local or downloaded-result
 workflows when NPZ conversion is enabled.
 
+Large files can instead be converted directly to a memory-mappable
+column store. Existing NPZ files remain supported:
+
+    from MolSpinPy import data
+
+    store = data.convert_dat_to_column_store("results.dat", "results.mspcols")
+    # Or migrate an existing archive one column at a time:
+    store = data.convert_npz_to_column_store("results.npz", "results.mspcols")
+
+    collection = data.DataCollection(store)
+    for group in collection:
+        for block in group.iter_chunks(["time(ns)", "GS.t0"], chunk_size=100_000):
+            process(block)
+    collection.close()
+
+A `.mspcols` directory contains one `.npy` file per column and is
+published atomically by writing `manifest.json` last. Incomplete
+conversions never appear as readable stores. `DataCollection` detects
+the legacy NPZ and column-store formats automatically; the `GroupView`
+and `DataCollection` access APIs are unchanged. Column-store reads use
+NumPy memory maps, while NPZ reads continue to materialize the requested
+ZIP member and obey the configured cache limit.
+
+Set a shared cache budget for process-based analysis with `MemoryPolicy`.
+The global value is divided across workers; it is a cache limit, not a
+hard process-RSS guarantee, because decompression buffers and analysis
+working arrays are outside the cache:
+
+    policy = data.MemoryPolicy(
+        global_cache_bytes=4 * 1024**3,
+        cache_bytes_per_worker=512 * 1024**2,
+        max_open_files_per_worker=4,
+        max_pending_batches=1,
+    )
+    results = data.map_files_bounded(
+        stores, analyze_one_collection, workers=8, memory_policy=policy
+    )
+
+`DataCollection.stats()` reports configured and peak cache bytes,
+materialized-column bytes, cache hits, misses, evictions, mapped-column
+opens, open NPZ handles, and current RSS when available. Run the same workload before and after conversion with:
+
+    python -m MolSpinPy.benchmarks.data_memory \
+        results-0.npz results-1.npz \
+        --columns 'Time(ns)' GS.t0 \
+        --workers 1 2 4 20 \
+        --access chunked
+
+Run equivalent commands on `.mspcols` paths and on the target HPC
+filesystem. The benchmark emits wall time, per-worker peak RSS, cache
+statistics, and a SHA-256 numerical-access fingerprint as JSON.
+It follows the standard benchmark interface as well:
+
+    memory_benchmark = msp.benchmarks.DataMemoryBenchmark(
+        ["results-0.npz", "results-1.npz"],
+        ["Time(ns)", "GS.t0"],
+        workers=[1, 2, 4, 20],
+        memory_policy=policy,
+    )
+    cases = list(memory_benchmark.iter_cases())
+    deployments = memory_benchmark.deploy_local()
+
+As with other benchmark classes, deployments expose the variant and
+result. Run `deploy_local()` inside the target HPC allocation when
+measuring HPC memory; it does not submit another MolSpin calculation.
+
 ## Time evolution plots
 
-`TimeEvolutionTool` accepts an NPZ file path or a dictionary of NumPy
-arrays. It locates a time column and state/population arrays, then
-provides line and stacked-area plots.
+`TimeEvolutionTool` accepts an NPZ file path, a `.mspcols` store, or a
+dictionary of NumPy arrays. It locates a time column and state/population
+arrays, then provides line and stacked-area plots. File-backed MolSpin
+results are resolved lazily through `DataCollection`; pass
+`memory_policy` to bound legacy NPZ column caching and call `close()` when
+finished.
 
     tool = msp.processing.TimeEvolutionTool(
         "results.npz",

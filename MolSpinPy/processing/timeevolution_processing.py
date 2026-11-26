@@ -1,7 +1,6 @@
 import os
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Mapping, Optional, Tuple, Union
 
-import matplotlib.cm as cm
 import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
 import numpy as np
@@ -9,6 +8,8 @@ import re
 import tempfile
 
 from ..runtime import Project, RemoteDeploy
+from ..data import DataCollection
+from ..data.column_store import is_column_store
 import shutil
 import atexit
 
@@ -33,9 +34,11 @@ class TimeEvolutionTool:
         local_cache_dir: Optional[str] = None,
         step_index: Optional[int] = None,
         task_key: Optional[str] = None,
+        memory_policy=None,
     ):
         self.cmap_input = cmap
-        self.raw_data: Dict[str, np.ndarray] = {}
+        self.raw_data: Mapping[str, np.ndarray] = {}
+        self._data_collection: Optional[DataCollection] = None
         self.project = project
         self.local_path: Optional[str] = None
 
@@ -51,8 +54,18 @@ class TimeEvolutionTool:
             if not os.path.exists(data):
                 raise FileNotFoundError(f"The file {data} does not exist.")
             self.local_path = os.path.abspath(data)
-            loaded = np.load(self.local_path)
-            self.raw_data = {k: loaded[k] for k in loaded.files}
+            with_data_collection = is_column_store(self.local_path)
+            if not with_data_collection:
+                with np.load(self.local_path, allow_pickle=True) as loaded:
+                    with_data_collection = "_group_map" in loaded.files
+            if with_data_collection:
+                self._data_collection = DataCollection(
+                    self.local_path, memory_policy=memory_policy
+                )
+                self.raw_data = self._data_collection.lazy_columns()
+            else:
+                with np.load(self.local_path, allow_pickle=True) as loaded:
+                    self.raw_data = {k: loaded[k] for k in loaded.files}
         elif isinstance(data, dict):
             self.raw_data = data
         else:
@@ -81,6 +94,11 @@ class TimeEvolutionTool:
 
         self.color_map: Dict[str, Tuple[float, float, float, float]] = {}
         self._setup_colors()
+
+    def close(self):
+        """Release collection handles and cached result columns."""
+        if self._data_collection is not None:
+            self._data_collection.close()
 
     def _construct_filename(self, target: str, step_index: Optional[int], task_key: Optional[str]) -> str:
         if target and target != "auto" and target.endswith(".npz"):
@@ -205,7 +223,7 @@ class TimeEvolutionTool:
 
     def _setup_colors(self) -> None:
         if isinstance(self.cmap_input, str):
-            colormap = cm.get_cmap(self.cmap_input, max(self.num_states, 1))
+            colormap = plt.get_cmap(self.cmap_input, max(self.num_states, 1))
         else:
             colormap = self.cmap_input
 

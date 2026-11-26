@@ -9,8 +9,10 @@ its own name, as ``float`` when it parses as numbers and as strings otherwise.
 import io
 import mmap
 import os
+import shutil
 import sys
 import time
+import uuid
 
 import numpy as np
 
@@ -160,6 +162,166 @@ def convert_series(base_file, start, stop, new_base_filename="", base_path="", s
     filenames = [f"{source_base}-{i}" for i in range(start, stop + 1)]
     new_filenames = [f"{target}/{target}-{i}" for i in range(start, stop + 1)]
     return convert_files(filenames, new_filenames, silent=silent)
+
+
+def _column_store_destination(source, destination):
+    if destination is None:
+        source_path = resolve_path(source)
+        if source_path.endswith(".dat"):
+            source_path = source_path[:-4]
+        elif source_path.endswith(".npz"):
+            source_path = source_path[:-4]
+        return source_path + ".mspcols"
+    destination = resolve_path(destination)
+    if os.path.isdir(destination):
+        basename = os.path.basename(resolve_path(source))
+        for suffix in (".dat", ".npz"):
+            if basename.endswith(suffix):
+                basename = basename[: -len(suffix)]
+                break
+        destination = os.path.join(destination, basename + ".mspcols")
+    return destination
+
+
+def _commit_column_store(destination, builder, source, source_type):
+    """Build in a sibling directory and publish only after the manifest is complete."""
+    if os.path.exists(destination):
+        raise FileExistsError(f"Column-store destination already exists: {destination}")
+    parent = os.path.dirname(destination) or "."
+    os.makedirs(parent, exist_ok=True)
+    temporary = os.path.join(parent, f".{os.path.basename(destination)}.tmp-{uuid.uuid4().hex}")
+    os.makedirs(temporary)
+    try:
+        columns = builder(temporary)
+        from .column_store import write_manifest
+
+        write_manifest(temporary, columns, source=source, source_type=source_type)
+        os.rename(temporary, destination)
+    except Exception:
+        shutil.rmtree(temporary, ignore_errors=True)
+        raise
+    return destination
+
+
+def convert_npz_to_column_store(source, destination=None):
+    """Convert one legacy NPZ into an atomic memory-mappable column store."""
+    source = resolve_path(source)
+    destination = _column_store_destination(source, destination)
+
+    def build(path):
+        columns = []
+        with np.load(source, allow_pickle=True) as archive:
+            if GROUP_MAP_KEY not in archive.files:
+                raise ValueError(f"NPZ file has no {GROUP_MAP_KEY!r} column: {source}")
+            for index, name in enumerate(archive.files):
+                filename = f"column-{index:04d}.npy"
+                np.save(os.path.join(path, filename), archive[name], allow_pickle=False)
+                columns.append({"name": name, "file": filename})
+        return columns
+
+    return _commit_column_store(destination, build, source, "npz")
+
+
+def _dat_layout(source):
+    header = None
+    rows = 0
+    numeric = None
+    widths = None
+    with open(source, "rb") as handle:
+        for line_number, raw in enumerate(handle, 1):
+            tokens = raw.decode("utf-8").split()
+            if not tokens:
+                continue
+            if header is None:
+                header = tokens
+                numeric = [False] + [True] * (len(header) - 1)
+                widths = [0] * len(header)
+                continue
+            if len(tokens) != len(header):
+                raise ValueError(
+                    f"{source}:{line_number} has {len(tokens)} columns, expected {len(header)}."
+                )
+            rows += 1
+            for index, token in enumerate(tokens):
+                widths[index] = max(widths[index], len(token))
+                if index and numeric[index]:
+                    try:
+                        float(token)
+                    except ValueError:
+                        numeric[index] = False
+    if header is None:
+        return [], 0, [], []
+    return header, rows, numeric, widths
+
+
+def convert_dat_to_column_store(source, destination=None, chunk_size=8192):
+    """Stream a DAT file into a completed column store without a full string table."""
+    source = _dat_path(source)
+    destination = _column_store_destination(source, destination)
+    if not isinstance(chunk_size, int) or chunk_size < 1:
+        raise ValueError("chunk_size must be a positive integer.")
+
+    def build(path):
+        header, row_count, numeric, widths = _dat_layout(source)
+        if not row_count:
+            raise ValueError("No data rows to write.")
+        dtypes = [
+            np.dtype("U{}".format(max(width, 1))) if index == 0 or not numeric[index] else np.dtype(float)
+            for index, width in enumerate(widths)
+        ]
+        names = [GROUP_MAP_KEY] + header[1:]
+        if len(set(names)) != len(names):
+            raise ValueError("DAT column names must be unique.")
+        columns = []
+        mappings = []
+        for index, name in enumerate(names):
+            filename = f"column-{index:04d}.npy"
+            columns.append({"name": name, "file": filename})
+            mappings.append(
+                np.lib.format.open_memmap(
+                    os.path.join(path, filename), mode="w+", dtype=dtypes[index], shape=(row_count,)
+                )
+            )
+        row_index = 0
+        try:
+            with open(source, "rb") as handle:
+                saw_header = False
+                block = []
+                for line_number, raw in enumerate(handle, 1):
+                    tokens = raw.decode("utf-8").split()
+                    if not tokens:
+                        continue
+                    if not saw_header:
+                        saw_header = True
+                        continue
+                    if len(tokens) != len(header):
+                        raise ValueError(
+                            f"{source}:{line_number} changed column count during conversion."
+                        )
+                    block.append(tokens)
+                    if len(block) == chunk_size:
+                        stop = row_index + len(block)
+                        table = np.asarray(block)
+                        for index, mapping in enumerate(mappings):
+                            mapping[row_index:stop] = table[:, index]
+                        row_index = stop
+                        block.clear()
+                if block:
+                    stop = row_index + len(block)
+                    table = np.asarray(block)
+                    for index, mapping in enumerate(mappings):
+                        mapping[row_index:stop] = table[:, index]
+                    row_index = stop
+            if row_index != row_count:
+                raise ValueError(f"{source} changed while it was being converted.")
+        finally:
+            for mapping in mappings:
+                mapping.flush()
+                mapping._mmap.close()
+            mappings.clear()
+        return columns
+
+    return _commit_column_store(destination, build, source, "dat")
 
 
 def combine_files(filenames, destination, silent=False):

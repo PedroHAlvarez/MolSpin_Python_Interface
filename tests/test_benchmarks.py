@@ -1,13 +1,39 @@
+import os
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+import numpy as np
+
 from MolSpinPy.benchmarks import (
     Cryptochrome4Benchmark,
+    DataMemoryBenchmark,
     SystemVariant,
 )
 
 
 class BenchmarkTests(unittest.TestCase):
+    def test_data_memory_benchmark_uses_standard_api(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "result.npz")
+            np.savez(
+                path,
+                _group_map=np.asarray(["1", "1", "2"]),
+                **{"Time(ns)": np.asarray([0.0, 1.0, 0.0]), "Value": np.arange(3)},
+            )
+            benchmark = DataMemoryBenchmark(
+                [path], ["Value"], workers=[1], access="chunked", chunk_size=2
+            )
+            cases = list(benchmark.iter_cases())
+            self.assertEqual(len(cases), 1)
+            self.assertEqual(cases[0].system_name, "DataMemory")
+            self.assertEqual(cases[0].parameters.workers, 1)
+            deployments = benchmark.deploy_local()
+            self.assertEqual(len(deployments), 1)
+            self.assertEqual(deployments[0].result["workers"], 1)
+            self.assertEqual(len(deployments[0].result["sha256"]), 64)
+            self.assertEqual(benchmark.variants[0].model["paths"], [path])
+
     def test_grid_for_each_variant(self):
         variants = [
             SystemVariant("small", {"spinsystems": {}}, 4),

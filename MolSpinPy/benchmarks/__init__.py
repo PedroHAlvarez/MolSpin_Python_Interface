@@ -21,7 +21,20 @@ __all__ = [
     "BenchmarkDeployment",
     "BenchmarkSystem",
     "Cryptochrome4Benchmark",
+    "DataMemoryBenchmark",
+    "DataMemoryParameters",
     "SystemVariant",
     "StochasticSchrodingerBenchmark",
     "StochasticSchrodingerParameters",
 ]
+
+
+def __getattr__(name):
+    if name in ("DataMemoryBenchmark", "DataMemoryParameters"):
+        from .data_memory import DataMemoryBenchmark, DataMemoryParameters
+
+        return {
+            "DataMemoryBenchmark": DataMemoryBenchmark,
+            "DataMemoryParameters": DataMemoryParameters,
+        }[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
