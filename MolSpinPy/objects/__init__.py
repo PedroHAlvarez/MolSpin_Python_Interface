@@ -9,6 +9,7 @@ from .ActionVariable import DictionaryBoundVariable
 from .ActionFunction import ActionScript
 from .ActionObject import Action
 from . import Actions
+from .BulkAction import BulkAction
 
 #from . import interaction
 #from . import state_object

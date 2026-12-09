@@ -122,8 +122,11 @@ class Project():
                 base[key] = value
         return base
             
-    def add_spin_system(self, spin_system):
-        self._spin_systems[spin_system.name] = spin_system
+    def add_spin_system(self, spin_system, mode = dictMode.CONCATINATE):
+        if mode == dictMode.REPLACE:
+            self._spin_systems = {spin_system.name: spin_system}
+        else:
+            self._spin_systems[spin_system.name] = spin_system
         self._sync_dict()
         return spin_system
 
@@ -141,6 +144,7 @@ class Project():
         """Write the object-built spin systems, settings and tasks into the project dictionary."""
         if not self._base_dict:
             self._base_dict = FileTemplate._init_input_data()
+            self._base_dict['spinsystems'] = {}
         for section in ('spinsystems', 'settings', 'tasks'):
             self._base_dict.setdefault(section, {})
         for name, system in self._spin_systems.items():

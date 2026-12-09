@@ -114,7 +114,9 @@ def is_tensor(s : str):
     named = r'^(?P<type>isotropic|anisotropic|matrix)\s*\((?P<content>.*)\)$'
     match = re.match(named, s, re.IGNORECASE)
     if match:
-        content = match.group('content')
+        content = match.group('content').strip()
+        if len(content) >= 2 and content[0] == content[-1] and content[0] in "\"'":
+            content = content[1:-1]
         content = normalize_delimiters(content)
         valid = tensor_input(content,True)
         return valid, match.group('type'), content

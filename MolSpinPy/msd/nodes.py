@@ -1,4 +1,5 @@
 import re
+from MolSpinPy.maths.tensor import Tensor
 from MolSpinPy.utility import regex_functions
 
 class Node:
@@ -33,7 +34,9 @@ class VarNode(Node):
                 val = val.get(part, "")
             else:
                 return f"MISSING_VAR:{self.var_name}"
-        
+
+        if isinstance(val, Tensor):
+            val = val.render_to_string()
         if isinstance(val, str):
             # Both checks only ever alter strings containing one of these markers.
             if "[" in val or "matrix" in val or "anisotropic" in val:

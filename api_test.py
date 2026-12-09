@@ -900,6 +900,159 @@ def test_task_spec():
     assert task.ConvertToDictionary()[1]["type"] == "HSGeneral"
     print("task spec ok")
 
+def test_powder_avg():
+    from MolSpinPy.objects import Settings, Task
+    from MolSpinPy.objects.spin_object import Electron, Nucleus
+    from MolSpinPy.maths.vector import Vector
+    from MolSpinPy.maths.tensor import Isotropic, Anisotropic, Matrix
+    from MolSpinPy.objects import interactions
+    from MolSpinPy.objects.ActionVariable import DictionaryBoundVariable
+    from MolSpinPy.objects.Actions import PowderAverage, PowderAverageMode
+
+    p = MolSpinPy.runtime.Project("complex_powder_test")
+
+    gs = MolSpinPy.objects.spin_system.SpinSystem("GS")
+    e1 = gs.add_electron(Electron("e1"))
+    e2 = gs.add_electron(Electron("e2"))
+    n1 = gs.add_nucleus(Nucleus("n1"))
+    e1.g_tensor = Anisotropic("2.00, 2.01, 2.02")
+    e2.g_tensor = Isotropic("2.0023")
+    n1.spin = 1.0
+    n1.g_tensor = Matrix("1.0, 0.0, 0.1; 0.0, 0.9, 0.0; 0.1, 0.0, 1.1")
+
+    gs.add_interaction(
+        interactions.Zeeman_Interaction(
+            "zeeman", [e1, e2], Vector("0.0 0.0 0.1")
+        )
+    )
+    gs.add_interaction(
+        interactions.Hyperfine_Interaction(
+            "hf",
+            e1,
+            n1,
+            Matrix("-2.7, 0.0, 0.1; 0.0, -2.6, 0.0; 0.1, 0.0, -2.14"),
+        )
+    )
+    gs.add_interaction(
+        interactions.Dipolar_Interaction(
+            "dipolar",
+            e1,
+            e2,
+            tensor=Anisotropic("-1.0, -1.0, 2.0"),
+        )
+    )
+    gs_dict = gs.ConvertToDictionary()[1]
+    gs_dict["interactions"]["strain"] = {
+        "type": "strain",
+        "e": '"1e-5 2e-5 3e-5 4e-5 5e-5 6e-5"',
+        "d": '"2.0 -1.0 0.5 0.2 0.1 -0.3"',
+    }
+    gs_dict["interactions"]["strain_modulated"] = {
+        "type": "strain",
+        "tensortype": "broadband",
+        "e": '"7e-5 8e-5 9e-5 1e-5 2e-5 3e-5"',
+    }
+    gs_dict["interactions"]["mw_drive"] = {
+        "type": "pulse",
+        "field": '"0.01 0.0 0.0"',
+        "frequency": "0.02",
+    }
+    gs_dict["interactions"]["disabled_field"] = {
+        "type": "singlespin",
+        "field": '"0.0 0.2 0.0"',
+        "enabled": False,
+    }
+
+    es = MolSpinPy.objects.spin_system.SpinSystem("ES")
+    es_e = es.add_electron(Electron("e_es"))
+    es_n = es.add_nucleus(Nucleus("n_es"))
+    es_e.g_tensor = Matrix("2.1, 0.05, 0.0; 0.05, 2.0, 0.0; 0.0, 0.0, 1.9")
+    es_n.g_tensor = Anisotropic("0.9, 1.0, 1.1")
+    es.add_interaction(
+        interactions.Zeeman_Interaction(
+            "zeeman_es", es_e, Vector("0.01 0.0 0.1")
+        )
+    )
+    es.add_interaction(
+        interactions.Hyperfine_Interaction(
+            "hf_es", es_e, es_n, Isotropic("12.5")
+        )
+    )
+
+    p.add_spin_system(gs)
+    p.add_spin_system(es)
+    p.set_settings(Settings(steps=4))
+    p.add_task(Task("TE", "HSGeneral", calculation="yields", totaltime=1000.0, timestep=1.0))
+    p.MSDdict["spinsystems"]["GS"] = gs_dict
+
+    m_mol = MolSpinPy.runtime.ActionManager(registry={})
+    pa_mol = PowderAverage(
+        model=p.MSDdict,
+        n_steps=4,
+        mode=PowderAverageMode.MOLECULE,
+        start_index=-1,
+        seed=42,
+        include_isotropic_tensors=False,
+    )
+    pa_mol.add_to_manager(m_mol)
+
+    expected_molecule_targets = {
+        "spinsystems.GS.spins.electrons.e1.tensor",
+        "spinsystems.GS.spins.nuclei.n1.tensor",
+        "spinsystems.GS.interactions.hf.tensor",
+        "spinsystems.GS.interactions.dipolar.tensor",
+        "spinsystems.GS.interactions.strain.e",
+        "spinsystems.GS.interactions.strain.d",
+        "spinsystems.ES.spins.electrons.e_es.tensor",
+        "spinsystems.ES.spins.nuclei.n_es.tensor",
+    }
+    print("Complex molecule targets:", sorted(pa_mol.path_transforms))
+    assert set(pa_mol.path_transforms) == expected_molecule_targets
+
+    baseline_hf = np.asarray(
+        DictionaryBoundVariable(
+            p.MSDdict, "spinsystems.GS.interactions.hf.tensor"
+        ).value.values
+    )
+    for step in range(4):
+        m_mol.run(step)
+        if step == 0:
+            np.testing.assert_allclose(
+                p.MSDdict["spinsystems"]["GS"]["interactions"]["hf"]["tensor"].values,
+                baseline_hf,
+            )
+
+    m_field = MolSpinPy.runtime.ActionManager(registry={})
+    pa_field = PowderAverage(
+        model=p.MSDdict,
+        n_steps=4,
+        mode=PowderAverageMode.FIELD,
+        start_index=-1,
+        seed=42,
+    )
+    pa_field.add_to_manager(m_field)
+    p.attach_ActionManager(m_field)
+
+    assert set(pa_field.path_transforms) == {
+        "spinsystems.GS.interactions.zeeman.field",
+        "spinsystems.ES.interactions.zeeman_es.field",
+    }
+    print("Complex field targets:", sorted(pa_field.path_transforms))
+    field_norms = {
+        path: np.linalg.norm(DictionaryBoundVariable(p.MSDdict, path).value)
+        for path in pa_field.path_transforms
+    }
+    for step in range(4):
+        p.manager.run(step)
+        for path in pa_field.path_transforms:
+            value = DictionaryBoundVariable(p.MSDdict, path).value
+            np.testing.assert_allclose(
+                np.linalg.norm(value), field_norms[path], atol=1e-12
+            )
+
+    p._dryRun()
+    print("complex powder avg example ok")
+
 
 #StrainT1times()
 #StrainPL()
@@ -915,3 +1068,4 @@ test_external_modules()
 test_very_complex_action()
 test_decorated_helper_rejected()
 test_dependency_limits()
+test_powder_avg()

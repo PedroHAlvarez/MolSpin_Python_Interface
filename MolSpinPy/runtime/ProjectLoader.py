@@ -10,11 +10,14 @@ import numpy as np
 
 from .. import objects
 from ..maths.list import List
+from ..maths.tensor import Tensor, CreateTensor
 from ..maths.vector import Vector
 from ..objects import ActionFunction as ActionFunctionModule
 from ..objects import object_spec
 from ..utility import code_capture
 from ..objects.ActionObject import Action
+from ..objects.ActionVariable import DictionaryBoundVariable
+from ..utility import regex_functions
 from .ActionManager import ActionManager
 from .Project import Project, dictMode
 
@@ -137,6 +140,15 @@ class ProjectLoader:
             sequences = entry.get("sequences", {})
             for pname, pvalue in entry.get("function_parameters", {}).items():
                 if pname in function._param_names and pname not in sequences:
+                    if function._param_types.get(pname) is tuple and isinstance(pvalue, list):
+                        pvalue = tuple(pvalue)
+                    if pname == "values" and binding["kind"] == "dictionary":
+                        bound_value = DictionaryBoundVariable(target, kwargs["key"]).value
+                        if isinstance(bound_value, Tensor):
+                            pvalue = tuple(
+                                self._restore_tensor_value(value)
+                                for value in pvalue
+                            )
                     kwargs[pname] = pvalue
             kwargs.update({k: v for k, v in sequences.items() if k in function._param_names})
 
@@ -144,6 +156,15 @@ class ProjectLoader:
         if timing.get("start") is not None:
             action.start = timing["start"]  # not accepted as a constructor keyword by Action
         return action
+
+    @staticmethod
+    def _restore_tensor_value(value):
+        if not isinstance(value, str):
+            return value
+        value_type, tensor_type, tensor_value = regex_functions.GetType(value)
+        if value_type != "matrix":
+            return value
+        return CreateTensor(tensor_value, tensor_type)
 
     def _build_function(self, entry):
         function_type = entry.get("function_type")

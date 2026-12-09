@@ -3,6 +3,7 @@ from . import ActionFunction
 
 import difflib
 import numpy as np
+from MolSpinPy import maths
 
 class TimeManager():
     def __init__(self, Action):
@@ -236,6 +237,15 @@ class Action():
             pass
         return False
 
+    @staticmethod
+    def can_round_trip_tensor(result, target):
+        if not isinstance(target, maths.tensor.Tensor) or not isinstance(result, str):
+            return False
+        value_type, tensor_type, tensor_value = ActionVariable.utility.regex_functions.GetType(result)
+        return value_type == "matrix" and bool(
+            maths.tensor.CreateTensor(tensor_value, tensor_type)
+        )
+
     def Test(self):
         from copy import copy
         print(f"---Testing {self.func.name}---")
@@ -261,6 +271,13 @@ class Action():
             is_valid_type = (
                 isinstance(result, test_type) 
                 or (test_type == np.ndarray and isinstance(result, list))
+                or (
+                    isinstance(test_var, maths.tensor.Tensor)
+                    and (
+                        isinstance(result, maths.tensor.Tensor)
+                        or self.can_round_trip_tensor(result, test_var)
+                    )
+                )
                 or self.can_upcast(result_type, test_type)
             )
 

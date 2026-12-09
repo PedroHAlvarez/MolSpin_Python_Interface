@@ -8,6 +8,7 @@ import platform
 import re
 
 from ..objects import object_spec
+from ..maths.tensor import Tensor
 from ..utility import code_capture
 from ..objects.ActionVariable import BoundVariable
 
@@ -70,6 +71,8 @@ class ProjectMetadata:
             return [ProjectMetadata._value(item) for item in value]
         if isinstance(value, enum.Enum):
             return f"{type(value).__name__}.{value.name}"
+        if isinstance(value, Tensor):
+            return value.render_to_string()
         if hasattr(value, "tolist"):
             return ProjectMetadata._value(value.tolist())
         if hasattr(value, "item"):

@@ -47,27 +47,62 @@ class DictionaryBoundVariable:
     def value(self):
         container,final_key = self._get_target()
         val = container[final_key]
-        t,v,c = utility.regex_functions.GetType(val)
+        if isinstance(val, maths.tensor.Tensor):
+            self.type = 'matrix'
+            return val
+        if isinstance(val, maths.vector.Vector):
+            self.type = 'vec'
+            return val.value
+        if isinstance(val, maths.list.List):
+            self.type = 'list'
+            return val.value
+        if isinstance(val, (int, float)):
+            self.type = 'float'
+            return float(val)
+        if not isinstance(val, str):
+            self.type = 'str'
+            return val
+
+        t, v, c = utility.regex_functions.GetType(val)
         if t == 'float':
             val = float(val)
         elif t == 'vec':
-            val = maths.vector.Vector(val)
+            val = maths.vector.Vector(val).value
         elif t == 'matrix':
-            val = maths.tensor.CreateTensor(c,v)
+            val = maths.tensor.CreateTensor(c, v)
         elif t == 'list':
-            val = maths.list.List(val, sep=self.sep)
-        elif t =='str':
+            val = maths.list.List(val, sep=self.sep).value
+        elif t == 'str':
             val = val
         else:
             raise ValueError("Type not supported")
         self.type = t
-        return getattr(val, 'value', val)
+        return val
+
     @value.setter
     def value(self,val):
         container,final_key = self._get_target()
         item = container[final_key]
-        if hasattr(item, 'value'):
-            item.value = val
+        if isinstance(val, str):
+            container[final_key] = val
+        elif isinstance(item, maths.tensor.Tensor):
+            if not isinstance(val, maths.tensor.Tensor):
+                val = maths.tensor.Matrix(
+                    maths.tensor.Tensor.convert_numpy_array_to_input_string(val)
+                )
+            container[final_key] = val
+        elif isinstance(item, maths.vector.Vector):
+            item._values = val
+        elif isinstance(item, maths.list.List):
+            item._values = val
+        elif self.type == 'matrix':
+            if not isinstance(val, maths.tensor.Tensor):
+                val = maths.tensor.Matrix(
+                    maths.tensor.Tensor.convert_numpy_array_to_input_string(val)
+                )
+            container[final_key] = val
+        elif hasattr(val, 'render_to_string'):
+            container[final_key] = val.render_to_string()
         elif self.type == 'list':
             container[final_key] = self.sep.join(map(str,val))
         elif self.type == 'vec':
